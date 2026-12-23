@@ -80,6 +80,8 @@ jobs:
           #  clean_min_kbytes: piso suave de cache de archivos (0 = apagado, se ajusta en vivo en
           #  /sys/module/vmscan/parameters/clean_min_kbytes). Por debajo del piso se comprime primero
           #  memoria anonima (zram) en vez de botar el codigo de las apps. Nunca bloquea ni mata.
+          #  mmap_ra_kbytes: tope de lectura alrededor de un fallo en archivos mapeados (0 = como el R10),
+          #  en /sys/module/filemap/parameters/mmap_ra_kbytes. No toca la lectura secuencial normal.
           if [ "$PERFIL" = liviano ]; then
             cat > "$GITHUB_WORKSPACE/liviano.txt" << 'EOF'
           # CONFIG_HZ_300 is not set
@@ -93,7 +95,7 @@ jobs:
             cat "$GITHUB_WORKSPACE/liviano.txt" >> "$CFG"
             cat > "$GITHUB_WORKSPACE/parche.py" << 'EOF'
           import sys
-          p = sys.argv[1]
+          p = 'mm/vmscan.c'
           s = open(p).read()
           def cambia(viejo, nuevo):
               global s
@@ -127,8 +129,36 @@ jobs:
           	else if (min_seq[LRU_GEN_ANON] < min_seq[LRU_GEN_FILE])
           ''')
           open(p, 'w').write(s)
+
+          p = 'mm/filemap.c'
+          s = open(p).read()
+          cambia('''static struct file *do_sync_mmap_readahead(struct vm_fault *vmf)
+          {
+          ''', '''/* JNV: cap for the mmap read-around, in KiB. 0 keeps the device read-ahead. */
+          static unsigned int jnv_mmap_ra_kbytes __read_mostly;
+          module_param_named(mmap_ra_kbytes, jnv_mmap_ra_kbytes, uint, 0644);
+
+          static struct file *do_sync_mmap_readahead(struct vm_fault *vmf)
+          {
+          	unsigned int cap = READ_ONCE(jnv_mmap_ra_kbytes) >> (PAGE_SHIFT - 10);
+          ''')
+          cambia('''	ra->start = max_t(long, 0, vmf->pgoff - ra->ra_pages / 2);
+          	ra->size = ra->ra_pages;
+          	ra->async_size = ra->ra_pages / 4;
+          ''', '''	if (cap && cap < ra->ra_pages) {
+          		ra->start = max_t(long, 0, vmf->pgoff - cap / 2);
+          		ra->size = cap;
+          		ra->async_size = 0;
+          	} else {
+          		ra->start = max_t(long, 0, vmf->pgoff - ra->ra_pages / 2);
+          		ra->size = ra->ra_pages;
+          		ra->async_size = ra->ra_pages / 4;
+          	}
+          ''')
+          cambia('#include <linux/export.h>\n', '#include <linux/export.h>\n#include <linux/moduleparam.h>\n')
+          open(p, 'w').write(s)
           EOF
-            python3 "$GITHUB_WORKSPACE/parche.py" mm/vmscan.c
+            python3 "$GITHUB_WORKSPACE/parche.py"
           fi
           git diff --stat
 
@@ -157,6 +187,7 @@ jobs:
               esac
             done < liviano.txt
             grep -q 'vmscan.clean_min_kbytes\|clean_min_kbytes' <(strings salida/Image) || { echo 'NO QUEDO: parche de cache'; mal=1; }
+            grep -q 'mmap_ra_kbytes' <(strings salida/Image) || { echo 'NO QUEDO: parche de lectura'; mal=1; }
           else
             grep -qx 'CONFIG_HZ_300=y' salida/config.txt || mal=1
           fi
@@ -171,3 +202,11 @@ jobs:
           path: salida/
           retention-days: 14
           if-no-files-found: error
+
+      - name: Guardar simbolos (para la optimizacion por uso real)
+        uses: actions/upload-artifact@v4
+        with:
+          name: vmlinux-JNV-${{ inputs.perfil }}
+          path: out/dist/vmlinux
+          retention-days: 14
+          if-no-files-found: warn
