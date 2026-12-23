@@ -1,0 +1,133 @@
+# Compara variantes del LZ4 del kernel con paginas de 4 KB, fuera del kernel.
+name: Banco LZ4
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RAW: https://raw.githubusercontent.com/belowzeroiq/kernel_msm-5.15/d246c8c17548bb1a2756092cabf34d11eedcde8c
+
+jobs:
+  banco:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Preparar
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user-static
+          mkdir -p k/linux k/asm
+          curl -fsSL "$RAW/include/linux/lz4.h" -o k/linux/lz4.h
+          for f in lz4_compress.c lz4_decompress.c lz4defs.h; do curl -fsSL "$RAW/lib/lz4/$f" -o "k/$f"; done
+          git clone -q --depth 1 --branch v1.10.0 https://github.com/lz4/lz4.git nuevo
+          cat > k/shim.h << 'EOF'
+          #pragma once
+          #include <stdint.h>
+          #include <stddef.h>
+          #include <string.h>
+          #include <endian.h>
+          #undef __LITTLE_ENDIAN
+          #define __LITTLE_ENDIAN 1234
+          #define CONFIG_64BIT 1
+          #define BITS_PER_LONG 64
+          #undef __always_inline
+          #define __always_inline inline __attribute__((always_inline))
+          #define likely(x) __builtin_expect(!!(x), 1)
+          #define unlikely(x) __builtin_expect(!!(x), 0)
+          #define __ffs(x) ((unsigned long)__builtin_ctzl(x))
+          #define __fls(x) (63UL - __builtin_clzl(x))
+          #define EXPORT_SYMBOL(x)
+          #define MODULE_LICENSE(x)
+          #define MODULE_DESCRIPTION(x)
+          #define BUILD_BUG_ON(c) ((void)sizeof(char[1 - 2 * !!(c)]))
+          #define __init
+          #define get_unaligned(p) ({ __typeof__(*(p)) v; __builtin_memcpy((void *)&v, p, sizeof(v)); *(__typeof__(*(p)) *)&v; })
+          #define put_unaligned(v, p) ({ __typeof__(*(p)) t = (v); __builtin_memcpy(p, &t, sizeof(t)); })
+          static inline uint16_t get_unaligned_le16(const void *p) { uint16_t v; __builtin_memcpy(&v, p, 2); return v; }
+          static inline void put_unaligned_le16(uint16_t v, void *p) { __builtin_memcpy(p, &v, 2); }
+          #define min_t(t, a, b) ((t)(a) < (t)(b) ? (t)(a) : (t)(b))
+          #define min(a, b) ((a) < (b) ? (a) : (b))
+          #define max(a, b) ((a) > (b) ? (a) : (b))
+          #define DIV_ROUND_UP(n, d) (((n) + (d) - 1) / (d))
+          EOF
+          for h in linux/types.h linux/string.h linux/module.h linux/kernel.h linux/init.h linux/bitops.h asm/unaligned.h; do
+            mkdir -p "k/$(dirname $h)"; echo '#include "shim.h"' > "k/$h"
+          done
+          cat > banco.c << 'EOF'
+          #define _GNU_SOURCE
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <time.h>
+          #include <sched.h>
+          #define P 4096
+          extern const char *nombre;
+          int comp(const char *s, char *d, void *w);
+          int desc(const char *s, char *d, int n);
+          static double t(void) { struct timespec a; clock_gettime(CLOCK_MONOTONIC, &a); return a.tv_sec + a.tv_nsec / 1e9; }
+          int main(int c, char **v)
+          {
+          	cpu_set_t m; CPU_ZERO(&m); CPU_SET(atoi(v[2]), &m); sched_setaffinity(0, sizeof(m), &m);
+          	FILE *f = fopen(v[1], "rb"); fseek(f, 0, SEEK_END); long n = ftell(f) / P; rewind(f);
+          	char *a = malloc(n * P), *o = malloc(n * 2 * P), b[P]; int *l = malloc(n * sizeof(int));
+          	static long long w[4096]; long tot = 0, i, mal = 0; double tc = 1e9, td = 1e9;
+          	if (fread(a, P, n, f) != (size_t)n) return 1;
+          	memset(o, 1, n * 2 * P);
+          	for (int r = 0; r < 5; r++) {
+          		double x = t(); tot = 0;
+          		for (i = 0; i < n; i++) { l[i] = comp(a + i * P, o + i * 2 * P, w); tot += l[i] >= 3072 ? P : l[i]; }
+          		x = t() - x; if (x < tc) tc = x;
+          		x = t(); for (i = 0; i < n; i++) desc(o + i * 2 * P, b, l[i]);
+          		x = t() - x; if (x < td) td = x;
+          	}
+          	for (i = 0; i < n; i++) { if (desc(o + i * 2 * P, b, l[i]) != P || memcmp(b, a + i * P, P)) mal++; }
+          	printf("cpu%s %-14s comprimir %6.2f us/pag | leer %5.2f us/pag | tamano %.2f%% | errores %ld de %ld\n", v[2], nombre, tc / n * 1e6, td / n * 1e6, 100.0 * tot / n / P, mal, n);
+          	return mal != 0;
+          }
+          EOF
+          cat > ker.c << 'EOF'
+          #include "linux/lz4.h"
+          #define T2(x) #x
+          #define T(x) T2(x)
+          const char *nombre = "kernel-" T(LZ4_MEMORY_USAGE);
+          int comp(const char *s, char *d, void *w) { return LZ4_compress_default(s, d, 4096, 8192, w); }
+          int desc(const char *s, char *d, int n) { return LZ4_decompress_safe(s, d, n, 4096); }
+          EOF
+          cat > nue.c << 'EOF'
+          #define LZ4_STATIC_LINKING_ONLY
+          #include "lz4.h"
+          #define T2(x) #x
+          #define T(x) T2(x)
+          const char *nombre = "1.10-" T(LZ4_MEMORY_USAGE);
+          int comp(const char *s, char *d, void *w) { return LZ4_compress_fast_extState(w, s, d, 4096, 8192, 1); }
+          int desc(const char *s, char *d, int n) { return LZ4_decompress_safe(s, d, n, 4096); }
+          EOF
+
+      - name: Compilar y comprobar
+        run: |
+          CC="clang --target=aarch64-linux-gnu -fuse-ld=lld -O3 -static"
+          mkdir sal
+          for m in 14 13 12 11 10; do
+            cp -r k "k$m"; sed -i "s/define LZ4_MEMORY_USAGE 14/define LZ4_MEMORY_USAGE $m/" "k$m/linux/lz4.h"
+            grep -q "define LZ4_MEMORY_USAGE $m" "k$m/linux/lz4.h"
+            $CC -fno-strict-aliasing -mgeneral-regs-only -I"k$m" -include "k$m/shim.h" -c "k$m/lz4_compress.c" -o c.o
+            $CC -fno-strict-aliasing -mgeneral-regs-only -I"k$m" -include "k$m/shim.h" -c "k$m/lz4_decompress.c" -o d.o
+            $CC -I"k$m" -include "k$m/shim.h" -c ker.c -o n.o
+            $CC banco.c c.o d.o n.o -o "sal/ker$m"
+          done
+          for m in 14 12 11; do
+            $CC -mgeneral-regs-only -DLZ4_MEMORY_USAGE=$m -Inuevo/lib -c nuevo/lib/lz4.c -o c.o
+            $CC -DLZ4_MEMORY_USAGE=$m -Inuevo/lib -c nue.c -o n.o
+            $CC banco.c c.o n.o -o "sal/nue$m"
+          done
+          cat k/*.c nuevo/lib/*.c nuevo/lib/*.h | head -c 1200000 > datos.bin
+          for b in sal/*; do qemu-aarch64-static "$b" datos.bin 0; done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: banco-lz4
+          path: sal
+          retention-days: 3
