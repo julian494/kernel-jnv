@@ -76,6 +76,10 @@ jobs:
           #  HZ 300 -> 250: valor estandar de Android 5.15; menos interrupciones por segundo.
           #  Kprofiles 3 -> 2: de "rendimiento" fijo a "equilibrado" (lo que traia antes del R10).
           #  TCP: fuera los algoritmos que no se usan (queda cubic y bbr3, que es el activo).
+          #  BFQ fuera: el disco queda en SSG, que es el que el codigo trae por defecto.
+          #  clean_min_kbytes: piso suave de cache de archivos (0 = apagado, se ajusta en vivo en
+          #  /sys/module/vmscan/parameters/clean_min_kbytes). Por debajo del piso se comprime primero
+          #  memoria anonima (zram) en vez de botar el codigo de las apps. Nunca bloquea ni mata.
           if [ "$PERFIL" = liviano ]; then
             cat > "$GITHUB_WORKSPACE/liviano.txt" << 'EOF'
           # CONFIG_HZ_300 is not set
@@ -84,8 +88,47 @@ jobs:
           # CONFIG_TCP_CONG_BIC is not set
           # CONFIG_TCP_CONG_WESTWOOD is not set
           # CONFIG_TCP_CONG_HTCP is not set
+          # CONFIG_IOSCHED_BFQ is not set
           EOF
             cat "$GITHUB_WORKSPACE/liviano.txt" >> "$CFG"
+            cat > "$GITHUB_WORKSPACE/parche.py" << 'EOF'
+          import sys
+          p = sys.argv[1]
+          s = open(p).read()
+          def cambia(viejo, nuevo):
+              global s
+              assert s.count(viejo) == 1, viejo
+              s = s.replace(viejo, nuevo)
+          cambia('''static int isolate_pages(struct lruvec *lruvec, struct scan_control *sc, int swappiness,
+          ''', '''/* JNV: soft floor for the page cache, in KiB. 0 disables it. */
+          static unsigned long jnv_clean_min_kbytes __read_mostly;
+          module_param_named(clean_min_kbytes, jnv_clean_min_kbytes, ulong, 0644);
+
+          static bool jnv_file_cache_low(struct scan_control *sc)
+          {
+          	unsigned long floor = READ_ONCE(jnv_clean_min_kbytes) >> (PAGE_SHIFT - 10);
+
+          	if (!floor || cgroup_reclaim(sc))
+          		return false;
+
+          	return global_node_page_state(NR_ACTIVE_FILE) +
+          	       global_node_page_state(NR_INACTIVE_FILE) < floor;
+          }
+
+          static int isolate_pages(struct lruvec *lruvec, struct scan_control *sc, int swappiness,
+          ''')
+          cambia('''	if (!swappiness)
+          		type = LRU_GEN_FILE;
+          	else if (min_seq[LRU_GEN_ANON] < min_seq[LRU_GEN_FILE])
+          ''', '''	if (!swappiness)
+          		type = LRU_GEN_FILE;
+          	else if (jnv_file_cache_low(sc))
+          		type = LRU_GEN_ANON;
+          	else if (min_seq[LRU_GEN_ANON] < min_seq[LRU_GEN_FILE])
+          ''')
+          open(p, 'w').write(s)
+          EOF
+            python3 "$GITHUB_WORKSPACE/parche.py" mm/vmscan.c
           fi
           git diff --stat
 
@@ -113,6 +156,7 @@ jobs:
                 CONFIG_*) grep -qxF "$l" salida/config.txt || { echo "NO QUEDO: $l"; mal=1; } ;;
               esac
             done < liviano.txt
+            grep -q 'vmscan.clean_min_kbytes\|clean_min_kbytes' <(strings salida/Image) || { echo 'NO QUEDO: parche de cache'; mal=1; }
           else
             grep -qx 'CONFIG_HZ_300=y' salida/config.txt || mal=1
           fi
