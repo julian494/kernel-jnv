@@ -1,7 +1,7 @@
 # Kernel JNV para Redmi Note 12 4G (tapas). Base: Zepharo R10 (belowzeroiq), commit fijo.
 # base    = igual al R10, solo cambia el nombre. Sirve para probar que nuestra compilacion arranca.
 # liviano = base + cambios de la lista LIVIANO.
-# liviano2 = liviano + tabla LZ4 de 4 KB y sin KFENCE ni PAGE_OWNER (herramientas de depuracion).
+# liviano2 = liviano + tabla LZ4 de 4 KB.
 # Sin KernelSU integrado: el root del celular va aparte, en init_boot.
 name: "Kernel JNV"
 
@@ -95,9 +95,8 @@ jobs:
           EOF
             #  LIVIANO2: LZ4 borraba una tabla de 16 KB por cada pagina de 4 KB; con 4 KB comprime
             #  5-10 % mas rapido y ocupa lo mismo (medido con paginas reales del celular).
-            #  PAGE_PINNER se queda: lo necesita el modulo de hybrid_mount.
+            #  NO quitar KFENCE ni PAGE_OWNER: cambia los CRC (1491 de 2291) y los modulos del fabricante no cargan.
             if [ "$PERFIL" = liviano2 ]; then
-              printf '%s\n' '# CONFIG_KFENCE is not set' '# CONFIG_PAGE_OWNER is not set' >> "$GITHUB_WORKSPACE/liviano.txt"
               sed -i 's/^#define LZ4_MEMORY_USAGE 14$/#define LZ4_MEMORY_USAGE 12/' include/linux/lz4.h
               grep -qx '#define LZ4_MEMORY_USAGE 12' include/linux/lz4.h
             fi
