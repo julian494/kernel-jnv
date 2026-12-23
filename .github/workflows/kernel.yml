@@ -1,0 +1,129 @@
+# Kernel JNV para Redmi Note 12 4G (tapas). Base: Zepharo R10 (belowzeroiq), commit fijo.
+# base    = igual al R10, solo cambia el nombre. Sirve para probar que nuestra compilacion arranca.
+# liviano = base + cambios de la lista LIVIANO.
+# Sin KernelSU integrado: el root del celular va aparte, en init_boot.
+name: "Kernel JNV"
+
+on:
+  workflow_dispatch:
+    inputs:
+      perfil:
+        description: "Version a compilar"
+        required: true
+        type: choice
+        default: "base"
+        options: ["base", "liviano"]
+
+permissions:
+  contents: read
+
+env:
+  SRC_URL: "https://github.com/belowzeroiq/kernel_msm-5.15"
+  SRC_SHA: "d246c8c17548bb1a2756092cabf34d11eedcde8c"
+  KDIR: "common_unified/common"
+  PERFIL: ${{ inputs.perfil }}
+
+jobs:
+  compilar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Preparar espacio, memoria y herramientas
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          sudo fallocate -l 12G /swap_jnv
+          sudo chmod 600 /swap_jnv
+          sudo mkswap /swap_jnv
+          sudo swapon /swap_jnv
+          sudo apt-get update -qq
+          sudo apt-get install -y repo rsync
+          git config --global user.name "ci"
+          git config --global user.email "ci@localhost"
+          git config --global color.ui false
+          df -h /; free -h
+
+      - name: Descargar el codigo exacto del R10
+        run: |
+          mkdir -p "$KDIR"
+          cd "$KDIR"
+          git init -q
+          git remote add origin "$SRC_URL"
+          git fetch -q --depth=1 origin "$SRC_SHA"
+          git checkout -q FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$SRC_SHA"
+
+      - name: Descargar el compilador de Android
+        run: |
+          repo init -u https://android.googlesource.com/kernel/manifest -b common-android13-5.15-lts --depth=1
+          repo sync -c --optimized-fetch --no-clone-bundle --no-tags -j4
+          rm -rf .repo common
+          df -h /
+
+      - name: Configurar
+        run: |
+          cd "$KDIR"
+          sed -i '/^DEFCONFIG=/d' build.config.gki
+          echo 'DEFCONFIG=unified_defconfig' >> build.config.gki
+          sed -i -e '/^KMI_SYMBOL_LIST_STRICT_MODE=/d' -e '/^TRIM_NONLISTED_KMI=/d' -e '/^KMI_ENFORCED=/d' \
+                 -e '/^MODULES_ORDER=/d' -e '/^MODULES_LIST=/d' build.config.gki.aarch64
+          printf '%s\n' 'KMI_SYMBOL_LIST_STRICT_MODE=0' 'TRIM_NONLISTED_KMI=0' 'KMI_ENFORCED=0' >> build.config.gki.aarch64
+
+          CFG=arch/arm64/configs/unified_defconfig
+          printf '%s\n' 'CONFIG_KALLSYMS=y' 'CONFIG_TMPFS_XATTR=y' 'CONFIG_TMPFS_POSIX_ACL=y' \
+                 "CONFIG_LOCALVERSION=\"-JNV-$PERFIL\"" >> "$CFG"
+
+          # LIVIANO:
+          #  HZ 300 -> 250: valor estandar de Android 5.15; menos interrupciones por segundo.
+          #  Kprofiles 3 -> 2: de "rendimiento" fijo a "equilibrado" (lo que traia antes del R10).
+          #  TCP: fuera los algoritmos que no se usan (queda cubic y bbr3, que es el activo).
+          if [ "$PERFIL" = liviano ]; then
+            cat > "$GITHUB_WORKSPACE/liviano.txt" << 'EOF'
+          # CONFIG_HZ_300 is not set
+          CONFIG_HZ_250=y
+          CONFIG_KP_DEFAULT_MODE=2
+          # CONFIG_TCP_CONG_BIC is not set
+          # CONFIG_TCP_CONG_WESTWOOD is not set
+          # CONFIG_TCP_CONG_HTCP is not set
+          EOF
+            cat "$GITHUB_WORKSPACE/liviano.txt" >> "$CFG"
+          fi
+          git diff --stat
+
+      - name: Compilar
+        run: |
+          OUT_DIR=out LTO=thin BUILD_CONFIG="$KDIR/build.config.gki.aarch64" build/build.sh -j"$(nproc)"
+
+      - name: Verificar que el kernel lleva lo que pedimos
+        run: |
+          mkdir -p salida
+          cp out/dist/Image salida/Image
+          # La config dentro de Image es la de fabrica (el autor la incrusta a proposito): se usa la real.
+          cp "$(find out -maxdepth 5 -name .config -path "*$KDIR*" | head -n 1)" salida/config.txt
+          test -s salida/config.txt
+          cp out/dist/vmlinux.symvers salida/ 2>/dev/null || true
+          strings salida/Image | grep -m1 'Linux version 5.15' | tee salida/version.txt
+          grep -q '5.15.216' salida/version.txt
+          grep -q "JNV-$PERFIL" salida/version.txt
+          mal=0
+          if [ "$PERFIL" = liviano ]; then
+            while IFS= read -r l; do
+              case "$l" in
+                "# "*" is not set") n=${l#\# }; n=${n%% *}
+                  if grep -q "^$n=" salida/config.txt; then echo "NO QUEDO: $l"; mal=1; fi ;;
+                CONFIG_*) grep -qxF "$l" salida/config.txt || { echo "NO QUEDO: $l"; mal=1; } ;;
+              esac
+            done < liviano.txt
+          else
+            grep -qx 'CONFIG_HZ_300=y' salida/config.txt || mal=1
+          fi
+          (cd salida && sha256sum Image > Image.sha256)
+          ls -l salida
+          exit $mal
+
+      - name: Guardar resultado
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-JNV-${{ inputs.perfil }}
+          path: salida/
+          retention-days: 14
+          if-no-files-found: error
