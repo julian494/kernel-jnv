@@ -1,0 +1,186 @@
+# Kernel 6.18 para tapas/topaz con las mejoras JNV.
+# Base: https://github.com/SanketRohilla/android_kernel_xiaomi_sm6225_6.18 (GPL-2.0), version v1.0.8.
+name: Kernel JNV 6.18
+
+on:
+  workflow_dispatch:
+    inputs:
+      variante:
+        description: Root incluido (bakasu acepta el gestor oficial de KernelSU)
+        required: true
+        default: bakasu
+        type: choice
+        options: [bakasu, ksunext, noksu]
+
+permissions:
+  contents: read
+
+env:
+  SRC_REPO: SanketRohilla/android_kernel_xiaomi_sm6225_6.18
+  SRC_SHA: da3d45375f1f0a7d81ad743b193295f817aaf638
+  LOCALVERSION: "-jnv-v1"
+  VARIANT: ${{ inputs.variante }}
+  LTO_MODE: full
+  LLD_THREADS: "2"
+
+jobs:
+  nucleo:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SRC_REPO }}
+          ref: ${{ env.SRC_SHA }}
+          path: ws
+
+      - name: Aplicar las mejoras JNV
+        run: |
+          cat > ws/parche618.py << 'EOF'
+          def editar(p, cambios):
+              s = open(p, encoding='utf-8').read()
+              for viejo, nuevo in cambios:
+                  assert s.count(viejo) == 1, (p, viejo)
+                  s = s.replace(viejo, nuevo)
+              open(p, 'w', encoding='utf-8', newline='\n').write(s)
+
+          editar('common/mm/vmscan.c', [
+          ('''static int isolate_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
+          ''', '''/* JNV: soft floor for the page cache, in KiB. 0 disables it. */
+          static unsigned long jnv_clean_min_kbytes __read_mostly;
+          module_param_named(clean_min_kbytes, jnv_clean_min_kbytes, ulong, 0644);
+
+          static bool jnv_file_cache_low(struct scan_control *sc)
+          {
+          	unsigned long floor = READ_ONCE(jnv_clean_min_kbytes) >> (PAGE_SHIFT - 10);
+
+          	if (!floor || cgroup_reclaim(sc))
+          		return false;
+
+          	return global_node_page_state(NR_ACTIVE_FILE) +
+          	       global_node_page_state(NR_INACTIVE_FILE) < floor;
+          }
+
+          static int isolate_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
+          '''),
+          ('''	int type = get_type_to_scan(lruvec, swappiness);
+
+          	for_each_evictable_type(i, swappiness) {
+          ''', '''	int type = get_type_to_scan(lruvec, swappiness);
+
+          	if (swappiness > MIN_SWAPPINESS + 1 && jnv_file_cache_low(sc))
+          		type = LRU_GEN_ANON;
+
+          	for_each_evictable_type(i, swappiness) {
+          '''),
+          ])
+
+          editar('common/mm/filemap.c', [
+          ('#include <linux/export.h>\n', '#include <linux/export.h>\n#include <linux/moduleparam.h>\n'),
+          ('''static struct file *do_sync_mmap_readahead(struct vm_fault *vmf)
+          {
+          ''', '''/* JNV: cap for the mmap read-around, in KiB. 0 keeps the device read-ahead. */
+          static unsigned int jnv_mmap_ra_kbytes __read_mostly;
+          module_param_named(mmap_ra_kbytes, jnv_mmap_ra_kbytes, uint, 0644);
+
+          static unsigned int jnv_mmap_ra_pages(struct file_ra_state *ra)
+          {
+          	unsigned int cap = READ_ONCE(jnv_mmap_ra_kbytes) >> (PAGE_SHIFT - 10);
+
+          	return min_not_zero(cap, ra->ra_pages);
+          }
+
+          static struct file *do_sync_mmap_readahead(struct vm_fault *vmf)
+          {
+          	unsigned int around;
+          '''),
+          ('''	if (vm_flags & VM_EXEC) {
+          		/*
+          		 * Allow arch to request''', '''	around = jnv_mmap_ra_pages(ra);
+          	if (vm_flags & VM_EXEC) {
+          		/*
+          		 * Allow arch to request'''),
+          ('round_up(ra->start + ra->ra_pages, 1UL << ra->order)', 'round_up(ra->start + around, 1UL << ra->order)'),
+          ('''		ra->start = max_t(long, 0, vmf->pgoff - ra->ra_pages / 2);
+          		if (is_vma''', '''		ra->start = max_t(long, 0, vmf->pgoff - around / 2);
+          		if (is_vma'''),
+          ('''		ra->size = ra->ra_pages;
+          		ra->async_size = ra->ra_pages / 4;
+          		ra->order = 0;
+          ''', '''		ra->size = around;
+          		ra->async_size = around < ra->ra_pages ? 0 : ra->ra_pages / 4;
+          		ra->order = 0;
+          '''),
+          ])
+          EOF
+          cd ws && python3 parche618.py && rm parche618.py && git diff --stat
+
+      - name: Preparar compilador y memoria
+        uses: ./ws/.github/actions/setup-k618
+        with:
+          swap_gb: "24"
+
+      - name: Compilar el nucleo
+        env:
+          STAGE: gki
+        run: |
+          chmod +x ws/ci/scripts/build_all_ci.sh
+          WS_ROOT="$PWD/ws" CI_ROOT="$PWD/ws/ci" \
+          CLANG_BIN="$PWD/prebuilts/clang-repo/clang-r584948c/bin" \
+          KBUILD_TOOLS_BIN="$PWD/prebuilts/kbt/linux_musl-x86/bin" \
+          MAKE43_BIN="$PWD/prebuilts/make43/bin" ws/ci/scripts/build_all_ci.sh
+
+      - name: Verificar los parches y empaquetar
+        run: |
+          strings ws/out-gki/vmlinux > cadenas.txt
+          grep -q 'mmap_ra_kbytes' cadenas.txt
+          grep -q 'clean_min_kbytes' cadenas.txt
+          tar -I 'zstd -3 -T2' -C ws -cf nucleo.tar.zst out-gki
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nucleo-618
+          path: nucleo.tar.zst
+          retention-days: 1
+
+  modulos:
+    needs: nucleo
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SRC_REPO }}
+          ref: ${{ env.SRC_SHA }}
+          path: ws
+
+      - name: Preparar compilador y memoria
+        uses: ./ws/.github/actions/setup-k618
+        with:
+          swap_gb: "12"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: nucleo-618
+
+      - name: Compilar los modulos y armar el ZIP
+        env:
+          STAGE: modules
+        run: |
+          tar -I zstd -C ws -xf nucleo.tar.zst && rm nucleo.tar.zst
+          find ws/out-gki/include ws/out-gki/scripts ws/out-gki/tools ws/out-gki/Module.symvers ws/out-gki/vmlinux \
+               -exec touch -c {} + 2>/dev/null || true
+          chmod +x ws/ci/scripts/build_all_ci.sh
+          WS_ROOT="$PWD/ws" CI_ROOT="$PWD/ws/ci" \
+          CLANG_BIN="$PWD/prebuilts/clang-repo/clang-r584948c/bin" \
+          KBUILD_TOOLS_BIN="$PWD/prebuilts/kbt/linux_musl-x86/bin" \
+          MAKE43_BIN="$PWD/prebuilts/make43/bin" ws/ci/scripts/build_all_ci.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: JNV-618-${{ inputs.variante }}
+          path: |
+            ws/out-release/*.zip
+            ws/out-release/SHA256SUMS
+          retention-days: 14
+          if-no-files-found: error
