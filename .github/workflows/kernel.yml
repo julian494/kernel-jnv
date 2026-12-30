@@ -2,6 +2,7 @@
 # base    = igual al R10, solo cambia el nombre. Sirve para probar que nuestra compilacion arranca.
 # liviano = base + cambios de la lista LIVIANO.
 # liviano2 = liviano + tabla LZ4 de 4 KB.
+# memoria = liviano + recorrido parcial en el reclamo directo (vmscan.direct_partial, apagado por defecto).
 # Sin KernelSU integrado: el root del celular va aparte, en init_boot.
 name: "Kernel JNV"
 
@@ -13,7 +14,7 @@ on:
         required: true
         type: choice
         default: "base"
-        options: ["base", "liviano", "liviano2", "inputboost"]
+        options: ["base", "liviano", "liviano2", "inputboost", "memoria"]
 
 permissions:
   contents: read
@@ -174,6 +175,102 @@ jobs:
           open(p, 'w').write(s)
           EOF
             python3 "$GITHUB_WORKSPACE/parche.py"
+            #  MEMORIA: portado de Linux 6.9 (b82b530740b9, "restore incremental cgroup iteration").
+            #  Una app que se queda sin memoria recorria TODOS los cgroups quitando un lote a cada uno
+            #  (~420 paginas medidas para un objetivo de 32). Con direct_partial=N para al juntar
+            #  max(32, N) paginas y la siguiente sigue donde quedo. 0 = igual que el R10.
+            if [ "$PERFIL" = memoria ]; then
+              cat > "$GITHUB_WORKSPACE/parche_mem.py" << 'EOF'
+          import sys
+          p = sys.argv[1] if len(sys.argv) > 1 else 'mm/vmscan.c'
+          s = open(p).read()
+          def cambia(viejo, nuevo):
+              global s
+              assert s.count(viejo) == 1, viejo
+              s = s.replace(viejo, nuevo)
+          cambia('''	unsigned int memcg_low_skipped:1;
+
+          ''', '''	unsigned int memcg_low_skipped:1;
+
+          	/* JNV: a partial cgroup walk was used / shared walk failed, scan them all */
+          	unsigned int memcg_partial_walk:1;
+          	unsigned int memcg_full_walk:1;
+
+          ''')
+          cambia('''static void shrink_node_memcgs(pg_data_t *pgdat, struct scan_control *sc)
+          {
+          	struct mem_cgroup *target_memcg = sc->target_mem_cgroup;
+          	struct mem_cgroup *memcg;
+
+          	memcg = mem_cgroup_iter(target_memcg, NULL, NULL);
+          	do {
+          ''', '''/*
+           * JNV: let global direct reclaimers stop walking the cgroup tree once they
+           * have max(nr_to_reclaim, direct_partial) pages. 0 disables it.
+           */
+          static unsigned int jnv_direct_partial __read_mostly;
+          module_param_named(direct_partial, jnv_direct_partial, uint, 0644);
+
+          static void shrink_node_memcgs(pg_data_t *pgdat, struct scan_control *sc)
+          {
+          	struct mem_cgroup *target_memcg = sc->target_mem_cgroup;
+          	struct mem_cgroup_reclaim_cookie reclaim = {
+          		.pgdat = pgdat,
+          	};
+          	struct mem_cgroup_reclaim_cookie *partial = NULL;
+          	unsigned long goal = READ_ONCE(jnv_direct_partial);
+          	struct mem_cgroup *memcg;
+
+          	/*
+          	 * The iterator state persists across invocations, so the next direct
+          	 * reclaimer continues where this one stopped. kswapd and cgroup limit
+          	 * reclaim always do full walks.
+          	 */
+          	if (goal && !current_is_kswapd() && !cgroup_reclaim(sc) &&
+          	    !sc->hibernation_mode && !sc->memcg_full_walk) {
+          		partial = &reclaim;
+          		sc->memcg_partial_walk = 1;
+          		goal = max(goal, sc->nr_to_reclaim);
+          	}
+
+          	memcg = mem_cgroup_iter(target_memcg, NULL, partial);
+          	do {
+          ''')
+          cambia('''			   sc->nr_reclaimed - reclaimed);
+
+          	} while ((memcg = mem_cgroup_iter(target_memcg, memcg, NULL)));
+          ''', '''			   sc->nr_reclaimed - reclaimed);
+
+          		/* If partial walks are allowed, bail once goal is reached */
+          		if (partial && sc->nr_reclaimed >= goal) {
+          			mem_cgroup_iter_break(target_memcg, memcg);
+          			break;
+          		}
+          	} while ((memcg = mem_cgroup_iter(target_memcg, memcg, partial)));
+          ''')
+          cambia('''	/* Aborted reclaim to try compaction? don't OOM, then */
+          	if (sc->compaction_ready)
+          		return 1;
+
+          ''', '''	/* Aborted reclaim to try compaction? don't OOM, then */
+          	if (sc->compaction_ready)
+          		return 1;
+
+          	/*
+          	 * With high concurrency a partial walk may not see enough cgroups to
+          	 * make progress. Scan all of them before considering an OOM kill.
+          	 */
+          	if (sc->memcg_partial_walk && !sc->memcg_full_walk) {
+          		sc->priority = initial_priority;
+          		sc->memcg_full_walk = 1;
+          		goto retry;
+          	}
+
+          ''')
+          open(p, 'w').write(s)
+          EOF
+              python3 "$GITHUB_WORKSPACE/parche_mem.py"
+            fi
           fi
           git diff --stat
 
@@ -193,7 +290,7 @@ jobs:
           grep -q '5.15.216' salida/version.txt
           grep -q "JNV-$PERFIL" salida/version.txt
           mal=0
-          if [ "$PERFIL" = liviano ] || [ "$PERFIL" = liviano2 ]; then
+          if [ "$PERFIL" = liviano ] || [ "$PERFIL" = liviano2 ] || [ "$PERFIL" = memoria ]; then
             while IFS= read -r l; do
               case "$l" in
                 "# "*" is not set") n=${l#\# }; n=${n%% *}
@@ -205,6 +302,9 @@ jobs:
             grep -q 'mmap_ra_kbytes' <(strings salida/Image) || { echo 'NO QUEDO: parche de lectura'; mal=1; }
           else
             grep -qx 'CONFIG_HZ_300=y' salida/config.txt || mal=1
+          fi
+          if [ "$PERFIL" = memoria ]; then
+            grep -q 'direct_partial' <(strings salida/Image) || { echo 'NO QUEDO: recorrido parcial'; mal=1; }
           fi
           if [ "$PERFIL" = inputboost ]; then
             grep -qx 'CONFIG_MSM_PERFORMANCE=y' salida/config.txt || { echo 'NO QUEDO: MSM_PERFORMANCE'; mal=1; }
