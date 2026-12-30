@@ -13,7 +13,7 @@ on:
         required: true
         type: choice
         default: "base"
-        options: ["base", "liviano", "liviano2"]
+        options: ["base", "liviano", "liviano2", "inputboost"]
 
 permissions:
   contents: read
@@ -73,6 +73,13 @@ jobs:
           printf '%s\n' 'CONFIG_KALLSYMS=y' 'CONFIG_TMPFS_XATTR=y' 'CONFIG_TMPFS_POSIX_ACL=y' \
                  "CONFIG_LOCALVERSION=\"-JNV-$PERFIL\"" >> "$CFG"
 
+          # INPUTBOOST: base + driver msm_performance (boost de CPU al tocar la pantalla).
+          #  Crea /sys/module/msm_performance/parameters/input_boost_freq|input_boost_ms.
+          #  Un solo cambio sobre base (regla A/B). Driver hoja: no deberia mover CRCs de vendor.
+          if [ "$PERFIL" = inputboost ]; then
+            echo 'CONFIG_MSM_PERFORMANCE=y' >> "$CFG"
+          fi
+
           # LIVIANO:
           #  HZ 300 -> 250: valor estandar de Android 5.15; menos interrupciones por segundo.
           #  Kprofiles 3 -> 2: de "rendimiento" fijo a "equilibrado" (lo que traia antes del R10).
@@ -83,7 +90,7 @@ jobs:
           #  memoria anonima (zram) en vez de botar el codigo de las apps. Nunca bloquea ni mata.
           #  mmap_ra_kbytes: tope de lectura alrededor de un fallo en archivos mapeados (0 = como el R10),
           #  en /sys/module/filemap/parameters/mmap_ra_kbytes. No toca la lectura secuencial normal.
-          if [ "$PERFIL" != base ]; then
+          if [ "$PERFIL" != base ] && [ "$PERFIL" != inputboost ]; then
             cat > "$GITHUB_WORKSPACE/liviano.txt" << 'EOF'
           # CONFIG_HZ_300 is not set
           CONFIG_HZ_250=y
@@ -186,7 +193,7 @@ jobs:
           grep -q '5.15.216' salida/version.txt
           grep -q "JNV-$PERFIL" salida/version.txt
           mal=0
-          if [ "$PERFIL" != base ]; then
+          if [ "$PERFIL" = liviano ] || [ "$PERFIL" = liviano2 ]; then
             while IFS= read -r l; do
               case "$l" in
                 "# "*" is not set") n=${l#\# }; n=${n%% *}
@@ -198,6 +205,9 @@ jobs:
             grep -q 'mmap_ra_kbytes' <(strings salida/Image) || { echo 'NO QUEDO: parche de lectura'; mal=1; }
           else
             grep -qx 'CONFIG_HZ_300=y' salida/config.txt || mal=1
+          fi
+          if [ "$PERFIL" = inputboost ]; then
+            grep -qx 'CONFIG_MSM_PERFORMANCE=y' salida/config.txt || { echo 'NO QUEDO: MSM_PERFORMANCE'; mal=1; }
           fi
           (cd salida && sha256sum Image > Image.sha256)
           ls -l salida
