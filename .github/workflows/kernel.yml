@@ -4,6 +4,7 @@
 # liviano2 = liviano + tabla LZ4 de 4 KB.
 # memoria = liviano + recorrido parcial en el reclamo directo (vmscan.direct_partial, apagado por defecto).
 # memoria2 = memoria + proteccion de cache de Linux 6.7 (vmscan.cache_protect, apagada por defecto).
+# memoria3 = memoria2 + zRAM que puede pasar al almacenamiento lo que no comprime o lleva rato sin usarse (apagado hasta configurarlo).
 # Sin KernelSU integrado: el root del celular va aparte, en init_boot.
 name: "Kernel JNV"
 
@@ -15,7 +16,7 @@ on:
         required: true
         type: choice
         default: "base"
-        options: ["base", "liviano", "liviano2", "inputboost", "memoria", "memoria2"]
+        options: ["base", "liviano", "liviano2", "inputboost", "memoria", "memoria2", "memoria3"]
 
 permissions:
   contents: read
@@ -180,7 +181,7 @@ jobs:
             #  Una app que se queda sin memoria recorria TODOS los cgroups quitando un lote a cada uno
             #  (~420 paginas medidas para un objetivo de 32). Con direct_partial=N para al juntar
             #  max(32, N) paginas y la siguiente sigue donde quedo. 0 = igual que el R10.
-            if [ "$PERFIL" = memoria ] || [ "$PERFIL" = memoria2 ]; then
+            if [ "$PERFIL" = memoria ] || [ "$PERFIL" = memoria2 ] || [ "$PERFIL" = memoria3 ]; then
               cat > "$GITHUB_WORKSPACE/parche_mem.py" << 'EOF'
           import sys
           p = sys.argv[1] if len(sys.argv) > 1 else 'mm/vmscan.c'
@@ -274,7 +275,7 @@ jobs:
             fi
             #  MEMORIA2: portado de Linux 6.7 (081488051d28, "fix underprotected page cache").
             #  El codigo y archivos de las apps entraban en la fila de "lo primero que se bota".
-            if [ "$PERFIL" = memoria2 ]; then
+            if [ "$PERFIL" = memoria2 ] || [ "$PERFIL" = memoria3 ]; then
               cat > "$GITHUB_WORKSPACE/parche_mem2.py" << 'EOF'
           import sys
           def parche(p, cambios):
@@ -331,6 +332,87 @@ jobs:
           EOF
               python3 "$GITHUB_WORKSPACE/parche_mem2.py"
             fi
+            #  MEMORIA3: la zRAM guarda sin comprimir lo que no se deja comprimir (134 MB medidos con el
+            #  celular lleno). Con un archivo de respaldo configurado, esas paginas pueden salir de la RAM.
+            #  huge_idle = solo las que ademas llevan rato sin usarse (igual que en Linux 5.16+).
+            if [ "$PERFIL" = memoria3 ]; then
+              echo 'CONFIG_ZRAM_WRITEBACK=y' >> "$CFG"
+              cat > "$GITHUB_WORKSPACE/parche_zram.py" << 'EOF'
+          import sys
+          p = sys.argv[1] if len(sys.argv) > 1 else 'drivers/block/zram/zram_drv.c'
+          s = open(p).read()
+          def cambia(viejo, nuevo):
+              global s
+              assert s.count(viejo) == 1, viejo
+              s = s.replace(viejo, nuevo)
+          cambia('''#define IDLE_WRITEBACK 2
+          ''', '''#define IDLE_WRITEBACK 2
+          #define HUGE_IDLE_WRITEBACK 3
+          ''')
+          cambia('''		mode = HUGE_WRITEBACK;
+          	else {
+          ''', '''		mode = HUGE_WRITEBACK;
+          	else if (sysfs_streq(buf, "huge_idle"))
+          		mode = HUGE_IDLE_WRITEBACK;
+          	else {
+          ''')
+          cambia('''		if (mode == IDLE_WRITEBACK &&
+          			  !zram_test_flag(zram, index, ZRAM_IDLE))
+          ''', '''		if ((mode == IDLE_WRITEBACK || mode == HUGE_IDLE_WRITEBACK) &&
+          			  !zram_test_flag(zram, index, ZRAM_IDLE))
+          ''')
+          cambia('''		if (mode == HUGE_WRITEBACK &&
+          			  !zram_test_flag(zram, index, ZRAM_HUGE))
+          ''', '''		if ((mode == HUGE_WRITEBACK || mode == HUGE_IDLE_WRITEBACK) &&
+          			  !zram_test_flag(zram, index, ZRAM_HUGE))
+          ''')
+          open(p, 'w').write(s)
+          EOF
+              python3 "$GITHUB_WORKSPACE/parche_zram.py"
+              #  Bloques internos de 64 bytes en vez de 128 como minimo: 70-80 % de las peticiones caben
+              #  (~11 MB medidos). NO usar CONFIG_ARM64_KMALLOC64: cambia estructuras de los modulos del
+              #  fabricante y el control de CRC no lo detecta.
+              cat > "$GITHUB_WORKSPACE/parche_slab.py" << 'EOF'
+          import sys
+          r = sys.argv[1] if len(sys.argv) > 1 else '.'
+          def parche(p, cambios):
+              s = open(p).read()
+              for viejo, nuevo in cambios:
+                  assert s.count(viejo) == 1, (p, s.count(viejo), viejo)
+                  s = s.replace(viejo, nuevo)
+              open(p, 'w').write(s)
+
+          parche(r + '/include/linux/slab.h', [
+          ('''#define ARCH_KMALLOC_MINALIGN ARCH_DMA_MINALIGN
+          #define KMALLOC_MIN_SIZE ARCH_DMA_MINALIGN
+          #define KMALLOC_SHIFT_LOW ilog2(ARCH_DMA_MINALIGN)
+          ''', '''/*
+           * JNV: every SM6225 core has 64 byte cache lines, so a 64 byte kmalloc cache is
+           * DMA safe. ARCH_KMALLOC_MINALIGN stays at 128: vendor modules were built with
+           * structure layouts that depend on it.
+           */
+          #define ARCH_KMALLOC_MINALIGN ARCH_DMA_MINALIGN
+          #define KMALLOC_MIN_SIZE 64
+          #define KMALLOC_SHIFT_LOW 6
+          '''),
+          ('''#define __assume_kmalloc_alignment __assume_aligned(ARCH_KMALLOC_MINALIGN)
+          ''', '''#define __assume_kmalloc_alignment __assume_aligned(KMALLOC_MIN_SIZE)
+          '''),
+          ('''	if (KMALLOC_MIN_SIZE <= 64 && size > 128 && size <= 192)
+          ''', '''	if (KMALLOC_MIN_SIZE <= 32 && size > 128 && size <= 192)
+          ''')])
+          parche(r + '/mm/slab_common.c', [
+          ('''	if (KMALLOC_MIN_SIZE >= 128) {
+          ''', '''	if (KMALLOC_MIN_SIZE >= 64) {
+          '''),
+          ('''			if (KMALLOC_MIN_SIZE <= 64 && i == 7 &&
+          ''', '''			if (KMALLOC_MIN_SIZE <= 32 && i == 7 &&
+          ''')])
+          EOF
+              python3 "$GITHUB_WORKSPACE/parche_slab.py"
+              #  Cabeceras del kernel guardadas dentro de la imagen: Android no las usa.
+              echo '# CONFIG_IKHEADERS is not set' >> "$CFG"
+            fi
           fi
           git diff --stat
 
@@ -350,7 +432,7 @@ jobs:
           grep -q '5.15.216' salida/version.txt
           grep -q "JNV-$PERFIL" salida/version.txt
           mal=0
-          if [ "$PERFIL" = liviano ] || [ "$PERFIL" = liviano2 ] || [ "$PERFIL" = memoria ] || [ "$PERFIL" = memoria2 ]; then
+          if [ "$PERFIL" = liviano ] || [ "$PERFIL" = liviano2 ] || [ "$PERFIL" = memoria ] || [ "$PERFIL" = memoria2 ] || [ "$PERFIL" = memoria3 ]; then
             while IFS= read -r l; do
               case "$l" in
                 "# "*" is not set") n=${l#\# }; n=${n%% *}
@@ -363,10 +445,16 @@ jobs:
           else
             grep -qx 'CONFIG_HZ_300=y' salida/config.txt || mal=1
           fi
-          if [ "$PERFIL" = memoria2 ]; then
+          if [ "$PERFIL" = memoria3 ]; then
+            grep -qx 'CONFIG_ZRAM_WRITEBACK=y' salida/config.txt || { echo 'NO QUEDO: ZRAM_WRITEBACK'; mal=1; }
+            grep -q '^CONFIG_IKHEADERS=' salida/config.txt && { echo 'NO QUEDO: IKHEADERS'; mal=1; }
+            grep -q 'KMALLOC_MIN_SIZE 64' "$KDIR/include/linux/slab.h" || { echo 'NO QUEDO: bloques de 64'; mal=1; }
+            grep -q 'huge_idle' <(strings salida/Image) || { echo 'NO QUEDO: huge_idle'; mal=1; }
+          fi
+          if [ "$PERFIL" = memoria2 ] || [ "$PERFIL" = memoria3 ]; then
             grep -q 'cache_protect' <(strings salida/Image) || { echo 'NO QUEDO: proteccion de cache'; mal=1; }
           fi
-          if [ "$PERFIL" = memoria ] || [ "$PERFIL" = memoria2 ]; then
+          if [ "$PERFIL" = memoria ] || [ "$PERFIL" = memoria2 ] || [ "$PERFIL" = memoria3 ]; then
             grep -q 'direct_partial' <(strings salida/Image) || { echo 'NO QUEDO: recorrido parcial'; mal=1; }
           fi
           if [ "$PERFIL" = inputboost ]; then
